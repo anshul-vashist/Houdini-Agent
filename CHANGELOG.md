@@ -24,4 +24,4 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Vision-guided self-correction and multi-view semantic scoring.
 - Deep RAG integration with 700+ SOP node docs and FX recipes.
 - Model Context Protocol (MCP) server for external editor integration (Cursor, etc.).
-- Comprehensive "Zero-Warning" tool API with built-in schema validation.
+- Tool API with built-in JSON Schema validation of every call.

@@ -2,7 +2,7 @@
 
 # HoudiniMind
 
-**Agentic AI for SideFX Houdini 21 — local-first, tool-using, zero-hallucination.**
+**Agentic AI for SideFX Houdini 21 — tool-using, with schema-validated tool calls.**
 
 [![CI](https://github.com/waveWhirlVfx/houdinimind/actions/workflows/ci.yml/badge.svg)](https://github.com/waveWhirlVfx/houdinimind/actions)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
@@ -18,12 +18,12 @@ HoudiniMind is a multi-agent framework that drives SideFX Houdini 21 via a curat
 ## Features
 
 - **Plan → Act → Observe loop** with a critic that gates tool calls before they touch the scene.
-- **Zero-hallucination tool layer** — every call is validated against a JSON Schema in `data/schema/`; unknown keys and out-of-range values are rejected before any `hou.*` call.
+- **Schema-validated tool layer** — every call is validated against a JSON Schema in `data/schema/`; unknown keys and out-of-range values are rejected before any `hou.*` call. This blocks malformed tool calls; it does not guarantee the model's plan is correct, which is why the Observe/Verify steps exist.
 - **32,768-token context** with sliding compaction for dense node networks.
 - **Deep RAG 2.0** — 700+ SOP node docs, 50+ furniture recipes, VEX snippets, and logic workflows queried at planning time.
 - **Real-time flight recorder** — every session writes a line-buffered `session.md` that survives hard Houdini crashes.
 - **MCP server** — drive Houdini from Cursor, or any MCP client.
-- **PySide6 panel** — thread-safe; the viewport never freezes during agent work.
+- **PySide6 panel** — thread-safe; `hou` calls are marshalled to the main thread so the UI stays responsive during agent work.
 
 ---
 

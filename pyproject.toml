@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "houdinimind"
 version = "2.0.0"
-description = "Agentic AI for SideFX Houdini 21 — local-first, tool-using, zero-hallucination."
+description = "Agentic AI for SideFX Houdini 21 — tool-using, with schema-validated tool calls."
 readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.11,<3.12"
