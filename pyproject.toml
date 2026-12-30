@@ -82,6 +82,9 @@ line-length = 100
 target-version = "py311"
 extend-exclude = ["tests/fake_hou.py", "data/**", "scripts/**", "tools/**", "install.py"]
 
+[tool.ruff.format]
+exclude = ["*.md"]
+
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "B", "UP", "RUF"]
 ignore = [

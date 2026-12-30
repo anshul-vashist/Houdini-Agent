@@ -72,7 +72,8 @@ Create `data/policies.json` to protect parts of a scene:
 - MCP clients cannot be asked, so `confirm` refuses them unless Houdini runs with
   `HOUDINIMIND_MCP_ALLOW_DANGEROUS=1`. `deny` always applies.
 
-Overwriting an existing cache or file always asks, without any rule. Run `/policy` after editing.
+Without any rule, export, bake, HDA and documentation tools ask before they overwrite an existing file, and the prompt names
+it. Files written by `execute_python` or by a node you cook yourself are not checked. Run `/policy` after editing.
 
 ## Escalation
 
