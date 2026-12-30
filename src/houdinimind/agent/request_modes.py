@@ -70,6 +70,16 @@ READ_ONLY_TOOLS = {
     "get_memory_usage",
     "suggest_optimization",
     "eval_hscript",
+    # Pure inspection: these used to count as scene edits, which let a turn that
+    # changed nothing pass the "a write tool ran" completion check.
+    "audit_network_layout",
+    "audit_spatial_layout",
+    "deep_error_trace",
+    "get_parameter_details",
+    "get_pdg_work_items",
+    "get_simulation_diagnostic",
+    "get_stacking_offset",
+    "suggest_node_repairs",
 }
 
 NON_SCENE_MUTATING_WRITE_TOOLS = {

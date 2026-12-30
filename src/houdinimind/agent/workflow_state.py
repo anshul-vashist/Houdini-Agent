@@ -78,6 +78,14 @@ class WorkflowStateStore:
                     FOREIGN KEY(run_id) REFERENCES workflow_runs(run_id)
                 );
 
+                CREATE TABLE IF NOT EXISTS workflow_plan_steps (
+                    run_id          TEXT PRIMARY KEY,
+                    scene           TEXT NOT NULL DEFAULT '',
+                    steps_json      TEXT NOT NULL DEFAULT '[]',
+                    updated_ts      REAL NOT NULL,
+                    FOREIGN KEY(run_id) REFERENCES workflow_runs(run_id)
+                );
+
                 CREATE INDEX IF NOT EXISTS idx_workflow_events_run ON workflow_events(run_id, ts);
                 CREATE INDEX IF NOT EXISTS idx_workflow_events_type ON workflow_events(event_type);
                 """
@@ -90,6 +98,7 @@ class WorkflowStateStore:
         request_mode: str,
         plan: dict | None = None,
         checkpoint_path: str = "",
+        scene: str = "",
     ) -> str:
         run_id = uuid.uuid4().hex[:16]
         now = time.time()
@@ -122,6 +131,10 @@ class WorkflowStateStore:
                     _json({"request_mode": request_mode, "checkpoint_path": checkpoint_path}),
                 ),
             )
+            conn.execute(
+                "INSERT INTO workflow_plan_steps (run_id, scene, updated_ts) VALUES (?, ?, ?)",
+                (run_id, scene or "", now),
+            )
         return run_id
 
     def update_plan(self, run_id: str, plan: dict | None) -> None:
@@ -140,6 +153,48 @@ class WorkflowStateStore:
                 """,
                 (run_id, now, _json({"plan": plan or {}})),
             )
+
+    def save_plan_steps(self, run_id: str, steps: list[dict[str, Any]]) -> None:
+        with self._conn() as conn:
+            conn.execute(
+                "UPDATE workflow_plan_steps SET steps_json=?, updated_ts=? WHERE run_id=?",
+                (_json(steps), time.time(), run_id),
+            )
+
+    def latest_resumable_run(self, max_age_s: float = 7 * 86400.0) -> dict[str, Any] | None:
+        """The most recent planned run, if it stopped with plan steps still open.
+
+        Only the newest planned run qualifies: "continue" must never reach back past
+        a finished build to an older abandoned one.
+        """
+        with self._conn() as conn:
+            row = conn.execute(
+                """
+                SELECT r.run_id, r.user_goal, r.request_mode, r.status, r.plan_json,
+                       r.updated_ts, p.steps_json, p.scene
+                FROM workflow_runs r
+                JOIN workflow_plan_steps p ON p.run_id = r.run_id
+                WHERE p.steps_json != '[]'
+                ORDER BY r.created_ts DESC
+                LIMIT 1
+                """
+            ).fetchone()
+        if row is None or row["status"] == "completed":
+            return None
+        if time.time() - row["updated_ts"] > max_age_s:
+            return None
+        steps = _load_json(row["steps_json"], [])
+        if all(step.get("status") in {"done", "skipped"} for step in steps):
+            return None
+        return {
+            "run_id": row["run_id"],
+            "user_goal": row["user_goal"],
+            "request_mode": row["request_mode"],
+            "status": row["status"],
+            "plan": _load_json(row["plan_json"], {}),
+            "plan_steps": steps,
+            "scene": row["scene"],
+        }
 
     def update_checkpoint(self, run_id: str, checkpoint_path: str) -> None:
         if not run_id or not checkpoint_path:

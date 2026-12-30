@@ -363,6 +363,9 @@ class PanelDispatchMixin:
           /models           — List currently available Ollama models
           /clear            — Clear conversation history
           /doctor           — Run a quick health-check on agent, Ollama, RAG, memory
+          /plan             — Show the current build plan and what is done
+          /reviews          — Show versions handed over for review and their verdicts
+          /policy           — Reload data/policies.json and list the active rules
           /help             — Show available slash commands
         """
         stripped = (text or "").strip()
@@ -488,9 +491,50 @@ class PanelDispatchMixin:
                 self._add_system_note("Usage: `/schedule on|off|now|status`")
             return True
 
+        if cmd == "/plan":
+            ledger = getattr(self.agent, "_plan_ledger", None)
+            self._add_system_note(ledger.render() if ledger else "No build plan is active.")
+            return True
+
+        if cmd == "/reviews":
+            iterations = getattr(self.agent, "iterations", None)
+            text = iterations.render("", self.agent._scene_key(), limit=12) if iterations else ""
+            self._add_system_note(text or "No versions have been handed over in this scene yet.")
+            return True
+
+        if cmd == "/policy":
+            policy = getattr(self.agent, "tool_policy", None)
+            if policy is None:
+                self._add_system_note("Policies are not available.")
+                return True
+            policy.reload()
+            lines = [f"- **{r.action}** `{r.rule_id}`: {r.message}" for r in policy.rules]
+            lines += [f"- ⚠️ {error}" for error in policy.errors]
+            self._add_system_note(
+                "**Tool policies**\n" + ("\n".join(lines) or f"No rules in {policy.path}")
+            )
+            return True
+
         if cmd == "/skill":
             loader = getattr(self, "_skill_loader", None)
-            if arg == "list":
+            library = getattr(self.agent, "skill_library", None)
+            if arg == "library":
+                if library is None:
+                    self._add_system_note("The skill library is not available.")
+                    return True
+                library.reload()
+                lines = [f"- `{s.name}` ({s.source}): {s.description}" for s in library.all()]
+                lines += [f"- ⚠️ `{name}`: {error}" for name, error in library.errors.items()]
+                self._add_system_note("**Skill library**\n" + "\n".join(lines))
+            elif arg.startswith("forget"):
+                name = arg[len("forget") :].strip()
+                if library is not None and library.forget(name):
+                    self._add_system_note(f"Forgot learned skill '{name}'.")
+                else:
+                    self._add_system_note(
+                        f"No learned skill named '{name}'. `/skill library` lists them."
+                    )
+            elif arg == "list":
                 if loader:
                     st = loader.status()
                     loaded = ", ".join(st["loaded"]) or "(none)"
@@ -515,7 +559,10 @@ class PanelDispatchMixin:
                 else:
                     self._add_system_note("SkillLoader not initialized.")
             else:
-                self._add_system_note("Usage: `/skill list` or `/skill reload <name>`")
+                self._add_system_note(
+                    "Usage: `/skill library`, `/skill forget <name>`, `/skill list` or "
+                    "`/skill reload <name>`"
+                )
             return True
 
         if cmd == "/reloadtools":
@@ -548,8 +595,13 @@ class PanelDispatchMixin:
                 "  `/clear`               — Clear conversation history\n"
                 "  `/doctor`              — Agent health check\n"
                 "  `/schedule on|off|now|status` — Control scheduled AutoResearch\n"
-                "  `/skill list`          — List loaded skills\n"
-                "  `/skill reload <name>` — Hot-reload a skill by name\n"
+                "  `/plan`                — Show the build plan and what is done\n"
+                "  `/reviews`             — Show reviewed versions and their verdicts\n"
+                "  `/policy`              — Reload and list tool policies\n"
+                "  `/skill library`       — List procedures the agent can load\n"
+                "  `/skill forget <name>` — Delete a procedure learned from an accepted build\n"
+                "  `/skill list`          — List loaded tool plugins\n"
+                "  `/skill reload <name>` — Hot-reload a tool plugin by name\n"
                 "  `/reloadtools`         — Hot-reload all agent tool modules from disk\n"
                 "  `/help`                — Show this message"
             )

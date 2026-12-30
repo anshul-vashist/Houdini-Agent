@@ -8,7 +8,7 @@ import time
 
 from PySide6 import QtCore, QtGui, QtWidgets
 
-from ._widgets import ModernStyles
+from ._widgets import HOU_AVAILABLE, ModernStyles
 
 
 class PanelStateMixin:
@@ -375,7 +375,7 @@ class PanelStateMixin:
         has_debug_log = bool(debug_log_path and os.path.isfile(debug_log_path))
 
         can_general = has_agent and (not self._busy)
-        can_scene = not self._busy
+        can_scene = (not self._busy) and HOU_AVAILABLE
         can_memory = (not self._busy) and has_memory
         can_history = (not self._busy) and has_conversation
 

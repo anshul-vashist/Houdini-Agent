@@ -23,6 +23,9 @@ from houdinimind.agent.tool_selection import select_relevant_tool_schemas
 from houdinimind.agent.tools import _core as core
 from houdinimind.agent.tools import _scene_tools as scene_tools
 
+# Another test module may have imported these before the mock was installed.
+scene_observer_mod.hou = hou
+
 
 class TestIntelligence(unittest.TestCase):
     def test_parameter_aliases(self):

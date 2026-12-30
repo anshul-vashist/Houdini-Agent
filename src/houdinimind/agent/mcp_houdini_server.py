@@ -58,6 +58,33 @@ def _default_port():
     return _env_int("HOUDINIMIND_MCP_PORT", DEFAULT_MCP_PORT)
 
 
+def _data_dir():
+    """The data folder the panel's agent uses, so both obey the same policies.json."""
+    default = os.path.join(HOUDINIMIND_ROOT, "data")
+    try:
+        with open(os.path.join(default, "core_config.json"), encoding="utf-8") as f:
+            configured = str(json.load(f).get("data_dir") or "")
+    except (OSError, ValueError):
+        return default
+    return configured if os.path.isdir(configured) else default
+
+
+def _expand_path(path):
+    """Expand $HIP-style variables the way Houdini would."""
+    if not HOU_AVAILABLE or "$" not in path:
+        return os.path.expanduser(os.path.expandvars(path))
+    fut: Future = Future()
+
+    def _run():
+        try:
+            fut.set_result(_hou.text.expandString(path))
+        except BaseException as exc:
+            fut.set_exception(exc)
+
+    hdefereval.executeDeferred(_run)
+    return os.path.expanduser(fut.result(timeout=15))
+
+
 def _ping_existing_server(host, port, timeout=1.0):
     try:
         with socket.create_connection((host, port), timeout=timeout) as sock:
@@ -372,7 +399,8 @@ class MCPHoudiniServer:
 
     def _get_mcp_tools(self):
         """Convert TOOL_SCHEMAS to MCP-compliant tool definitions."""
-        from houdinimind.agent.tools import TOOL_SCHEMAS
+        from houdinimind.agent.request_modes import READ_ONLY_TOOLS
+        from houdinimind.agent.tools import TOOL_SAFETY_TIERS, TOOL_SCHEMAS
 
         mcp_tools = []
         for schema in TOOL_SCHEMAS:
@@ -382,6 +410,11 @@ class MCPHoudiniServer:
                     "name": func.get("name"),
                     "description": func.get("description"),
                     "inputSchema": func.get("parameters", {"type": "object", "properties": {}}),
+                    "annotations": {
+                        "readOnlyHint": func.get("name") in READ_ONLY_TOOLS,
+                        "destructiveHint": TOOL_SAFETY_TIERS.get(func.get("name"), "safe")
+                        in {"confirm", "dangerous"},
+                    },
                 }
             )
         return mcp_tools
@@ -399,6 +432,27 @@ class MCPHoudiniServer:
             )
             return
         self._send_response(client_socket, req_id, result["result"])
+
+    def _policy_refusal(self, tool_name, params):
+        """Apply the studio's policies.json to remote clients too.
+
+        There is nobody to ask over MCP, so "confirm" refuses unless the artist launched
+        Houdini with confirmations switched off. "deny" always refuses.
+        """
+        from houdinimind.agent.policy import ToolPolicy
+        from houdinimind.agent.request_modes import READ_ONLY_TOOLS
+
+        policy = ToolPolicy(os.path.join(_data_dir(), "policies.json"), expand_path=_expand_path)
+        decision = policy.evaluate(tool_name, params, is_read=tool_name in READ_ONLY_TOOLS)
+        if decision.action == "deny" or (decision.action == "confirm" and not self.allow_dangerous):
+            return {
+                "error": {
+                    "code": -32003,
+                    "message": f"Not run: {decision.message}",
+                    "data": {"policy": decision.rule_id, "action": decision.action},
+                }
+            }
+        return None
 
     # Per-tool execution timeout (seconds). Keeps the MCP thread from blocking
     # forever when Houdini's main thread is busy cooking or stuck.
@@ -429,6 +483,9 @@ class MCPHoudiniServer:
         try:
             if not isinstance(params, dict):
                 return {"error": {"code": -32602, "message": "Tool params must be an object"}}
+            refusal = self._policy_refusal(tool_name, params)
+            if refusal is not None:
+                return refusal
 
             def _run():
                 return TOOL_FUNCTIONS[tool_name](**params)
@@ -487,12 +544,12 @@ class MCPHoudiniServer:
 
                 text_out = f"Status: {status}\nMessage: {msg}"
                 if data:
-                    text_out += f"\nData: {json.dumps(data, indent=2)}"
+                    text_out += f"\nData: {json.dumps(data, indent=2, default=str)}"
 
                 content.append({"type": "text", "text": text_out})
                 is_error = status != "ok"
             else:
-                content.append({"type": "text", "text": json.dumps(result, indent=2)})
+                content.append({"type": "text", "text": json.dumps(result, indent=2, default=str)})
 
             # Brief yield so Houdini's event loop can repaint between consecutive
             # tool calls. Configurable via HOUDINIMIND_MCP_YIELD_MS — set to 0
@@ -501,7 +558,10 @@ class MCPHoudiniServer:
                 yield_ms = _env_int("HOUDINIMIND_MCP_YIELD_MS", 50)
                 if yield_ms > 0:
                     time.sleep(yield_ms / 1000.0)
-            return {"result": {"content": content, "isError": is_error}}
+            payload = {"content": content, "isError": is_error}
+            if isinstance(result, dict):
+                payload["structuredContent"] = json.loads(json.dumps(result, default=str))
+            return {"result": payload}
         except Exception as e:
             return {
                 "error": {

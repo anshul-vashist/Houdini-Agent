@@ -345,7 +345,8 @@ class OllamaClient:
             return chosen
 
         routed = (self._model_routing.get(task) or "").strip()
-        if routed and task in self._force_model_routing_tasks:
+        # "escalation" is only ever requested when a model was configured for it.
+        if routed and (task == "escalation" or task in self._force_model_routing_tasks):
             if self.debug_logger:
                 self.debug_logger.log_model_routing(
                     task=task,

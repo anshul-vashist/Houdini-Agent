@@ -55,6 +55,8 @@ data/knowledge/*.vectors.json
 data/knowledge/processed/
 data/db/*.db
 data/db/*.enc
+data/skills/learned/
+data/policies.json
 reports/
 
 # Scratch test artefacts (auto-regenerated, timestamp changes every run)

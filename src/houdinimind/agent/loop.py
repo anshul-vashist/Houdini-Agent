@@ -41,7 +41,8 @@ from ..debug import DebugLogger
 from ..memory.world_model import WorldModel
 from . import preconditions as _preconditions
 from . import request_modes as _request_modes
-from ._tokenizer import count_message_tokens, count_tokens
+from ._tokenizer import count_message_tokens, count_messages_tokens, count_tokens
+from .agent_tools import AGENT_READ_TOOLS, AgentTools
 from .agentic_controller import AgenticController, summarize_agentic_plan
 from .budget import TurnBudget
 from .clarification import Clarifier
@@ -55,8 +56,12 @@ from .components import (
     VerificationPhase,
     VisionPhase,
 )
+from .context_engine import ContextEngine, ToolResultStore
 from .critic import RepairCritic
+from .iteration_ledger import IterationLedger
 from .llm_client import OllamaClient
+from .plan_ledger import LEDGER_TAG, PlanLedger, lint_plan
+from .policy import ToolPolicy
 from .proxy_reference import ReferenceProxyPlanner
 from .request_modes import (
     BUILD_INTENT_RE,
@@ -85,6 +90,7 @@ from .semantic_scoring import (
     format_scorecard,
     parse_view_score,
 )
+from .skill_library import SkillLibrary
 from .sub_agents import (
     DebuggerAgent,
     OrchestratorAgent,
@@ -121,6 +127,8 @@ _query_is_complex = _request_modes._query_is_complex
 # Houdini main thread is blocked), we convert the error into a soft "skipped"
 # status so the loop continues toward the actual user goal instead of
 # spinning on optional inspection retries.
+PARALLEL_SAFE_TOOLS = frozenset(READ_ONLY_TOOLS) | AGENT_READ_TOOLS
+
 OPTIONAL_CONTEXT_TOOLS = frozenset(
     {
         "get_scene_summary",
@@ -310,7 +318,7 @@ class AgentLoop:
         )
         self._turn_budget = TurnBudget(
             wall_clock_s=max(10.0, float(config.get("turn_wall_clock_s", 240.0))),
-            max_input_tokens=max(2000, int(config.get("turn_max_input_tokens", 200_000))),
+            max_input_tokens=max(2000, int(config.get("turn_max_input_tokens", 800_000))),
             max_output_tokens=max(500, int(config.get("turn_max_output_tokens", 16_000))),
             enabled=bool(config.get("turn_budget_enabled", True)),
         )
@@ -452,6 +460,8 @@ class AgentLoop:
         # Tool Validator: schema-based argument validation
         self._tool_validator = ToolValidator(TOOL_SCHEMAS)
 
+        self._init_agent_services()
+
         # Vision Feedback: VLM evaluates viewport after builds
         self._vision_enabled = bool(config.get("vision_enabled", True))
 
@@ -546,6 +556,298 @@ class AgentLoop:
             self._register_scene_event_listener()
 
         self._load_cross_turn_failures()
+
+    # ── Agent services: context, plan ledger, skills, reviews, policy ─
+    def _init_agent_services(self) -> None:
+        import os
+
+        config = self.config
+        data_dir = config.get("data_dir", "data")
+        self._context_engine = ContextEngine(
+            ToolResultStore(max_entries=int(config.get("context_result_store_size", 200))),
+            keep_recent_results=int(config.get("context_keep_recent_results", 6)),
+            max_messages=int(config.get("context_max_messages", 60)),
+        )
+        self.tool_policy = ToolPolicy(
+            os.path.join(data_dir, "policies.json"), expand_path=self._expand_path
+        )
+        for problem in self.tool_policy.errors:
+            print(f"[HoudiniMind] Policy file: {problem}")
+        self.skill_library = SkillLibrary(data_dir)
+        try:
+            self.iterations = IterationLedger(os.path.join(data_dir, "db", "iterations.db"))
+        except Exception as e:
+            self.iterations = None
+            print(f"[HoudiniMind] Iteration ledger unavailable: {e}")
+        self._plan_ledger: PlanLedger | None = None
+        self._awaiting_review: dict | None = None
+        self._turn_request_mode = "advice"
+        self._turn_has_skills = False
+        self._turn_write_trace: list[dict] = []
+        self._turn_discovered_tools: dict[str, dict] = {}
+        self._pending_pinned_context: list[str] = []
+        self._active_schemas: list = []
+        self._agent_tools = (
+            AgentTools(self) if bool(config.get("agent_tools_enabled", True)) else None
+        )
+
+    def _reset_agent_services(self) -> None:
+        self._plan_ledger = None
+        self._awaiting_review = None
+        self._turn_has_skills = False
+        self._turn_write_trace = []
+        self._turn_discovered_tools = {}
+        self._pending_pinned_context = []
+        self._scene_key_cache = None
+
+    def _expand_path(self, path: str) -> str:
+        """Expand $HIP-style variables the way Houdini would."""
+        import os
+
+        if HOU_AVAILABLE and "$" in path:
+            try:
+                return str(self._hou_call(lambda: hou.text.expandString(path), _timeout_s=5.0))
+            except Exception as e:
+                self.debug_logger.log_system_note(f"Path expansion fell back to os env: {e}")
+        return os.path.expanduser(os.path.expandvars(path))
+
+    def _scene_key(self) -> str:
+        """Identify the open .hip so review history never leaks between scenes."""
+        cached = getattr(self, "_scene_key_cache", None)
+        if cached is not None:
+            return cached
+        key = ""
+        if HOU_AVAILABLE:
+            try:
+                key = str(self._hou_call(lambda: hou.hipFile.path(), _timeout_s=5.0) or "")
+            except Exception:
+                key = ""
+        self._scene_key_cache = key
+        return key
+
+    def _existing_nodes(self, paths: list[str]) -> set[str] | None:
+        """Return which of `paths` exist, or None when the scene cannot be asked."""
+        if not HOU_AVAILABLE:
+            return None
+        try:
+            return self._hou_call(
+                lambda: {p for p in paths if hou.node(p) is not None}, _timeout_s=10.0
+            )
+        except Exception as e:
+            self.debug_logger.log_system_note(f"Node existence check skipped: {e}")
+            return None
+
+    def _node_exists(self, path: str) -> bool | None:
+        existing = self._existing_nodes([path])
+        return None if existing is None else path in existing
+
+    def _activate_tools(self, schemas: list[dict]) -> None:
+        """Make discovered tools callable for the rest of the turn."""
+        present = {(s.get("function") or {}).get("name") for s in self._active_schemas}
+        for schema in schemas:
+            name = schema["function"]["name"]
+            self._turn_discovered_tools[name] = schema
+            if name not in present:
+                self._active_schemas.append(schema)
+
+    def _queue_pinned_context(self, text: str) -> None:
+        self._pending_pinned_context.append(text)
+
+    def _flush_pinned_context(self, messages: list) -> None:
+        """Append queued context after the round's tool results, then pin it."""
+        for text in self._pending_pinned_context:
+            message = {"role": "system", "content": text}
+            messages.append(message)
+            self._context_engine.pin(message)
+        self._pending_pinned_context = []
+
+    def _compose_loop_schemas(self, tool_schemas: list | None, request_mode: str) -> list:
+        """Schemas for one loop: selected tools, tools found this turn, agent tools."""
+        schemas = list(tool_schemas or TOOL_SCHEMAS)
+        if getattr(self, "_agent_tools", None) is not None:
+            schemas.extend(self._turn_discovered_tools.values())
+            schemas.extend(
+                self._agent_tools.schemas(
+                    request_mode, fast=bool(getattr(self, "_fast_message_mode", False))
+                )
+            )
+        unique: dict[str, dict] = {}
+        for schema in schemas:
+            unique.setdefault((schema.get("function") or {}).get("name", ""), schema)
+        return list(unique.values())
+
+    def _set_plan_ledger(self, plan_data: dict | None) -> None:
+        self._plan_ledger = (
+            PlanLedger.from_plan(plan_data, on_change=self._persist_plan_ledger)
+            if bool(self.config.get("plan_ledger_enabled", True))
+            else None
+        )
+        if self._plan_ledger is not None:
+            self._persist_plan_ledger()
+
+    def _persist_plan_ledger(self) -> None:
+        run_id = getattr(self, "_current_workflow_run_id", None)
+        store = getattr(self, "workflow_state", None)
+        if not run_id or store is None or self._plan_ledger is None:
+            return
+        try:
+            store.save_plan_steps(run_id, self._plan_ledger.to_rows())
+        except Exception as e:
+            self.debug_logger.log_system_note(f"Plan ledger not saved: {e}")
+
+    def _lint_plan_note(self) -> str:
+        """Check the plan against Houdini's node list before anything is built."""
+        from . import tools as _tools_mod
+
+        interceptor = getattr(_tools_mod, "pipeline_interceptor", None)
+        if self._plan_ledger is None or not getattr(interceptor, "ready", False):
+            return ""
+        problems = lint_plan(
+            self._plan_ledger,
+            known_types=interceptor._all_node_types,
+            suggest=lambda name: interceptor.suggest_node_types(name, n=3),
+            existing=self._existing_nodes,
+        )
+        if not problems:
+            return ""
+        self.debug_logger.log_phase("plan_lint", status="warn", meta={"issues": problems[:8]})
+        return (
+            "[PLAN CHECK]\nThe plan was checked against Houdini's node list before execution. "
+            "Resolve these when you reach the step:\n- " + "\n- ".join(problems[:8])
+        )
+
+    def _build_agent_service_context(self, user_message: str, *, fast: bool) -> list[str]:
+        """Skill index and pending artist review, when either is relevant."""
+        notes = []
+        if self._agent_tools is None:
+            return notes
+        if not fast and bool(self.config.get("skills_enabled", True)):
+            index = self.skill_library.render_index(
+                user_message, limit=int(self.config.get("skills_top_k", 4))
+            )
+            if index:
+                self._turn_has_skills = True
+                notes.append(index)
+        if self.iterations is not None:
+            try:
+                pending = self.iterations.render_pending(self._scene_key())
+            except Exception as e:
+                pending = ""
+                self.debug_logger.log_system_note(f"Iteration ledger read skipped: {e}")
+            if pending:
+                notes.append(pending)
+        return notes
+
+    def _inject_plan_status(self, messages: list) -> list:
+        """Show current plan progress at the end of the context, replacing the last copy."""
+        cleaned = [
+            m
+            for m in messages
+            if not (
+                m.get("role") == "system" and str(m.get("content") or "").startswith(LEDGER_TAG)
+            )
+        ]
+        ledger = getattr(self, "_plan_ledger", None)
+        if ledger is not None:
+            cleaned.append({"role": "system", "content": ledger.render()})
+        return cleaned
+
+    def _observe_tool_outcome(self, tool_name: str, args: dict, res: dict, is_write: bool) -> None:
+        """Feed one finished scene tool into the plan ledger, write trace and post hooks."""
+        if res.get("_meta", {}).get("dry_run"):
+            return
+        if is_write and res.get("status") == "ok":
+            self._turn_write_trace.append({"tool": tool_name, "args": dict(args)})
+        ledger = getattr(self, "_plan_ledger", None)
+        if ledger is not None:
+            ledger.observe_tool(tool_name, args, res, is_write=is_write)
+
+    def _record_nested_call(self, tool_name: str, args: dict, res: dict) -> dict:
+        """Log a scene tool that an agent tool ran, exactly like a direct call."""
+        is_write = tool_name not in READ_ONLY_TOOLS
+        ok = res.get("status") == "ok"
+        self.debug_logger.log_tool_call(tool_name, args, res)
+        if self.memory:
+            self.memory.log_tool_call(tool_name, args, res)
+        if self.on_tool_call:
+            self.on_tool_call(tool_name, args, res)
+        self._observe_tool_outcome(tool_name, args, res, is_write)
+        return {
+            "tool": tool_name,
+            "ok": ok,
+            "write": is_write,
+            "target": str(
+                args.get("node_path") or args.get("name") or args.get("parent_path") or ""
+            ),
+            "summary": self._summarize_mutation(tool_name, args, res) if is_write and ok else None,
+        }
+
+    _RESUME_RE = re.compile(
+        r"^\s*(?:please\s+)?(?:continue|resume|keep going|carry on|finish (?:it|this|up))"
+        r"(?:\s+(?:with\s+)?(?:the|that|this|my|last|previous)?\s*(?:build|task|work|plan|setup))?"
+        r"(?:\s+please)?\s*[.!]*\s*$",
+        re.IGNORECASE,
+    )
+
+    def _find_resumable_run(self, user_message: str) -> dict | None:
+        """Match "continue" to the last build, if that build left plan steps open."""
+        store = getattr(self, "workflow_state", None)
+        if store is None or not self._RESUME_RE.match(user_message or ""):
+            return None
+        try:
+            run = store.latest_resumable_run(
+                max_age_s=86400.0 * float(self.config.get("resume_max_age_days", 7))
+            )
+        except Exception as e:
+            self.debug_logger.log_system_note(f"Resume lookup skipped: {e}")
+            return None
+        # A run saved for another .hip has nothing to continue here.
+        if run is None or run.get("scene", "") != self._scene_key():
+            return None
+        return run
+
+    def _restore_run(self, run: dict) -> str:
+        """Load a saved plan ledger and describe where it stopped."""
+        self._plan_ledger = PlanLedger.from_rows(
+            run["plan_steps"], on_change=self._persist_plan_ledger
+        )
+        paths = [s.node_path for s in self._plan_ledger.steps if s.node_path.startswith("/obj/")]
+        existing = self._existing_nodes(paths)
+        if existing is not None:
+            self._plan_ledger.reconcile(existing)
+        self._persist_plan_ledger()
+        done, total = self._plan_ledger.progress()
+        return (
+            f"[RESUMED BUILD]\nThe user wants the interrupted build finished: «{run['user_goal']}».\n"
+            f"{done} of {total} plan steps were already closed and have been checked against the "
+            "scene. Continue with the open steps; do not rebuild finished ones."
+        )
+
+    def on_user_feedback(self, accepted: bool) -> str:
+        """Record Accept/Reject from the artist. Returns a note for the UI."""
+        notes = []
+        # Only a version handed over in this very turn: accepting some other build must
+        # not approve an older effect that is still waiting for its review.
+        reviewed = self._awaiting_review
+        if reviewed is not None and self.iterations is not None:
+            verdict = "approved" if accepted else "rejected"
+            self.iterations.record_verdict(reviewed["id"], verdict)
+            notes.append(f"{reviewed['effect']} v{reviewed['version']} marked {verdict}.")
+        if accepted and bool(self.config.get("skill_learning_enabled", True)):
+            try:
+                skill = self.skill_library.learn(
+                    self._task_anchor or "",
+                    self._turn_write_trace,
+                    verification=self._last_turn_verification_text or "",
+                )
+            except OSError as e:
+                skill = None
+                notes.append(f"Skill could not be saved: {e}")
+            if skill is not None:
+                notes.append(f"Learned skill '{skill.name}' from this build.")
+        self._turn_write_trace = []
+        self._awaiting_review = None
+        return " ".join(notes)
 
     def _ensure_rag_loaded(self) -> bool:
         if self.rag:
@@ -1318,6 +1620,7 @@ class AgentLoop:
         self._turn_validation_issues: list[str] = []
         self._exhaustion_continuation_attempted = False  # HARDENING: reset per turn
         self._current_workflow_run_id = None
+        self._reset_agent_services()
         # If the user attached an image this turn, chat_with_vision already ran one
         # vision call. Pre-charge the budget so _perform_visual_self_check respects
         # the per-turn cap and doesn't fire a redundant second analysis.
@@ -4165,6 +4468,11 @@ class AgentLoop:
             self.debug_logger.log_system_note(f"Planning failed: {exc}")
             return None
 
+    @staticmethod
+    def _base_node_type(value) -> str:
+        """Lower-case node type without its version ('copytopoints::2.0' → 'copytopoints')."""
+        return re.sub(r"::\d+(?:\.\d+)*$", "", str(value or "").strip().lower())
+
     def _verify_plan_completion(
         self, plan_data: dict, tool_history: list[str], assistant_response: str
     ) -> str | None:
@@ -4184,33 +4492,42 @@ class AgentLoop:
         # but no exact path, or whose path didn't match — we then check whether
         # ANY child of the parent has that type, not just the exact name.
         expected_types: list[tuple[str, str, str]] = []  # (node_type, parent_or_path, action)
-        for phase in plan_data.get("phases", []):
-            for step in phase.get("steps", []):
-                node_path = step.get("node_path", "") or ""
-                node_type = (step.get("node_type", "") or "").strip().lower()
-                action = step.get("action", "") or ""
-                step_id = step.get("step")
-                if node_path and node_path.startswith("/obj"):
-                    try:
-                        result = self._tool_executor(
-                            "get_node_parameters", {"node_path": node_path}
-                        )
-                        if not (isinstance(result, dict) and result.get("status") != "error"):
-                            missing_nodes.append(
-                                f"Step {step_id}: {action} — node {node_path} not found in scene"
-                            )
-                    except Exception:
-                        pass
-
-                # If the step named a node_type, remember it for type-presence
-                # check below. This catches the case where the agent created
-                # a node of the right type but at a different path/name than
-                # the planner specified.
-                if node_type and node_type not in {"none", "n/a", "-"}:
-                    parent_hint = ""
-                    if node_path:
-                        parent_hint = node_path.rsplit("/", 1)[0] if "/" in node_path else ""
-                    expected_types.append((node_type, parent_hint or "/obj", action))
+        skipped = {
+            step.step_id
+            for step in (self._plan_ledger.steps if self._plan_ledger else [])
+            if step.status == "skipped"
+        }
+        steps = [
+            step
+            for phase in plan_data.get("phases", [])
+            for step in phase.get("steps", [])
+            if str(step.get("step")) not in skipped
+        ]
+        planned_paths = [
+            str(step.get("node_path"))
+            for step in steps
+            if str(step.get("node_path") or "").startswith("/obj/")
+        ]
+        existing = self._existing_nodes(planned_paths) if planned_paths else None
+        if existing is not None and self._plan_ledger is not None:
+            self._plan_ledger.confirm_existing(existing)
+        for step in steps:
+            node_path = step.get("node_path", "") or ""
+            node_type = self._base_node_type(step.get("node_type", ""))
+            action = step.get("action", "") or ""
+            has_type = bool(node_type) and node_type not in {"none", "n/a", "-"}
+            if existing is not None and node_path in planned_paths:
+                if node_path in existing:
+                    continue
+                if not has_type:
+                    missing_nodes.append(
+                        f"Step {step.get('step')}: {action} — node {node_path} not found in scene"
+                    )
+            # The agent may have created a node of the right type under another
+            # name; that satisfies the step, so check by type below.
+            if has_type:
+                parent_hint = node_path.rsplit("/", 1)[0] if "/" in node_path else ""
+                expected_types.append((node_type, parent_hint or "/obj", action))
 
         # Type-presence check: for each expected type, see if the scene has
         # at least one node of that type under the expected parent. Lifts the
@@ -4227,7 +4544,7 @@ class AgentLoop:
                     n_path = node.get("path") or ""
                     if self._is_scratch_path(n_path):
                         continue
-                    n_type = (node.get("type") or "").strip().lower()
+                    n_type = self._base_node_type(node.get("type"))
                     if not n_path or not n_type:
                         continue
                     parent = n_path.rsplit("/", 1)[0] if "/" in n_path else ""
@@ -4239,7 +4556,8 @@ class AgentLoop:
                         crumbs.pop()
                         scene_types_by_parent.setdefault("/".join(crumbs), set()).add(n_type)
 
-            for n_type, parent_hint, action in expected_types:
+            # Without a snapshot nothing is known about types; claim no gaps.
+            for n_type, parent_hint, action in expected_types if snapshot else []:
                 # Already explicitly missing-by-path → don't double count
                 # if the type also missing; just record the type miss with a
                 # clearer hint.
@@ -4270,6 +4588,10 @@ class AgentLoop:
                 f"approach — the plan was chosen for a reason. If you genuinely "
                 f"cannot use that node type, explain why before deviating."
             )
+
+        # Every step is closed by evidence: no need to pay for an LLM opinion.
+        if self._plan_ledger is not None and not self._plan_ledger.open_steps():
+            return None
 
         # Stage 2: LLM text comparison for non-node steps
         plan_json = json.dumps(plan_data, indent=2)
@@ -4364,10 +4686,21 @@ class AgentLoop:
         interaction_id = self._start_logged_interaction(interaction_message)
         self._turn_rules_before = rules_before
 
+        # "continue" after an interrupted build: work towards the original request
+        # and its saved plan, not towards the word "continue".
+        resumed_run = None if dry_run else self._find_resumable_run(user_message)
+        if resumed_run is not None:
+            user_message = resumed_run["user_goal"]
+            self._task_anchor = user_message[:600]
+
         before_snapshot = None
 
         self.debug_logger.log_turn_start(interaction_message, meta=self._debug_model_meta())
-        request_mode, _conf = self._classify_request_mode(user_message)
+        request_mode, _conf = (
+            (resumed_run["request_mode"], 1.0)
+            if resumed_run is not None
+            else self._classify_request_mode(user_message)
+        )
         self._emit_runtime_status(
             "turn_start",
             request_mode=request_mode,
@@ -4388,7 +4721,12 @@ class AgentLoop:
         # ── User clarification channel ───────────────────────────────────
         # If the request is too ambiguous to act on, ask one short question
         # instead of guessing. Skipped in fast mode and dry runs.
-        if not fast_turn and not dry_run and getattr(self, "_clarifier", None) is not None:
+        if (
+            not fast_turn
+            and not dry_run
+            and resumed_run is None
+            and getattr(self, "_clarifier", None) is not None
+        ):
             recent_clar = bool(getattr(self, "_last_turn_was_clarification", False))
             # Survive process restarts: scan the last assistant message for the flag.
             if not recent_clar:
@@ -4524,16 +4862,26 @@ class AgentLoop:
 
             # FIX-3: Structured Planning Pass
             plan_injection = ""
-            plan_data = (
-                None
-                if fast_turn
-                else self._generate_plan(
-                    user_message,
-                    request_mode,
-                    stream_callback,
-                    workflow_grounding=workflow_grounding,
+            resume_note = ""
+            if resumed_run is not None:
+                plan_data = resumed_run["plan"]
+                resume_note = self._restore_run(resumed_run)
+                if stream_callback:
+                    done, total = self._plan_ledger.progress()
+                    stream_callback(f"\u200b⏯️ Resuming: {done}/{total} plan steps done.\n\n")
+            else:
+                plan_data = (
+                    None
+                    if fast_turn
+                    else self._generate_plan(
+                        user_message,
+                        request_mode,
+                        stream_callback,
+                        workflow_grounding=workflow_grounding,
+                    )
                 )
-            )
+                if plan_data:
+                    self._set_plan_ledger(plan_data)
             if plan_data:
                 self._update_workflow_plan(plan_data)
                 steps_text = json.dumps(plan_data, indent=2)
@@ -4545,6 +4893,11 @@ class AgentLoop:
                     "Before your final answer, compare the built result against each plan validation line. If any line fails, fix it before claiming success.\n"
                     "After building, make sure the final visible output is merged if needed and ends at an OUT node."
                 )
+                lint_note = self._lint_plan_note()
+                if lint_note:
+                    plan_injection += f"\n\n{lint_note}"
+                if resume_note:
+                    plan_injection += f"\n\n{resume_note}"
 
             self._compress_history_if_needed()
             # ARCH-1: the plan goes in as an ephemeral system message (see below),
@@ -4557,11 +4910,14 @@ class AgentLoop:
                 self.memory_manager.save_conversation(self.conversation)
 
             # Inject the World Model into the system prompt
-            system_content = self.system_prompt + "\n\n" + self.world_model.to_prompt_context()
+            system_content = self.system_prompt
             few_shot = []
             if getattr(self, "model_adapter", None):
                 system_content = self.model_adapter.adapt_system_prompt(self.system_prompt)
                 few_shot = self.model_adapter.get_few_shot_message(user_message)
+
+            # Appended after adaptation, which used to discard the live scene state.
+            system_content += "\n\n" + self.world_model.to_prompt_context()
 
             base_messages = [
                 {"role": "system", "content": system_content},
@@ -4632,6 +4988,8 @@ class AgentLoop:
                     len(base_messages) - 1,
                     {"role": "system", "content": cognitive_memory},
                 )
+            for note in self._build_agent_service_context(user_message, fast=fast_turn):
+                base_messages.insert(len(base_messages) - 1, {"role": "system", "content": note})
             if dry_run:
                 base_messages.insert(
                     len(base_messages) - 1,
@@ -4841,6 +5199,7 @@ class AgentLoop:
                     )
                     if repair_plan:
                         plan_data = repair_plan
+                        self._set_plan_ledger(repair_plan)
                     repair_messages = [
                         *list(full_messages),
                         {"role": "assistant", "content": response_text},
@@ -4906,6 +5265,7 @@ class AgentLoop:
                 and request_mode in {"build", "debug"}
                 and HOU_AVAILABLE
                 and self._vision_capture_allowed()  # vision must be enabled
+                and not self._awaiting_review  # the artist is judging the look
                 and bool(self._last_turn_write_tools)
                 and not dry_run
             )
@@ -5725,7 +6085,13 @@ class AgentLoop:
         tool_history: list[str] = []
         write_tools: list[str] = []
         mutation_summaries: list[str] = []
-        active_schemas = tool_schemas or TOOL_SCHEMAS
+        active_schemas = self._compose_loop_schemas(tool_schemas, request_mode)
+        self._active_schemas = active_schemas  # find_tools appends to this list
+        self._turn_request_mode = request_mode
+        if _depth == 0:
+            self._context_engine.begin_turn(current_messages)
+        else:
+            self._context_engine.pin_last_user(current_messages)
         failed_attempts: dict = {}
         self._turn_tool_counts = {}
         self._turn_capture_pane_analyses = 0
@@ -5788,6 +6154,7 @@ class AgentLoop:
             # tool loops (e.g. wandering off into unrelated edits after ~10
             # rounds, once the original user message has been compressed out).
             current_messages = self._inject_task_anchor_reminder(current_messages)
+            current_messages = self._inject_plan_status(current_messages)
 
             msg = None
 
@@ -5815,12 +6182,10 @@ class AgentLoop:
 
                 # Budget bookkeeping: record input tokens before the call.
                 if getattr(self, "_turn_budget", None) is not None:
-                    try:
-                        in_tok = count_message_tokens(current_messages, model=self.llm.model)
-                    except Exception:
-                        in_tok = 0
-                    if in_tok:
-                        self._turn_budget.record_tokens(in_tokens=in_tok)
+                    self._turn_budget.record_tokens(
+                        in_tokens=count_messages_tokens(current_messages)
+                        + self._active_schema_tokens()
+                    )
 
                 # HARDENING: retry transient LLM failures with exponential backoff
                 # before giving up. Avoids losing entire turns to momentary Ollama hiccups.
@@ -5838,15 +6203,9 @@ class AgentLoop:
                         _llm_last_exc = None
                         # Budget bookkeeping: record output tokens.
                         if getattr(self, "_turn_budget", None) is not None and msg:
-                            try:
-                                out_tok = count_tokens(
-                                    str(msg.get("content") or ""),
-                                    model=self.llm.model,
-                                )
-                            except Exception:
-                                out_tok = 0
-                            if out_tok:
-                                self._turn_budget.record_tokens(out_tokens=out_tok)
+                            self._turn_budget.record_tokens(
+                                out_tokens=count_tokens(str(msg.get("content") or ""))
+                            )
                         break  # success
                     except Exception as _llm_exc:
                         _llm_last_exc = _llm_exc
@@ -5884,7 +6243,7 @@ class AgentLoop:
                 if hasattr(e, "code") and e.code == 400:
                     raise ConnectionError(
                         f"HTTP 400: Bad Request. The context window (history/verification data) "
-                        f"likely exceeded the {self.context_window} token limit."
+                        f"likely exceeded the {getattr(self.llm, 'context_window', 'configured')} token limit."
                     )
                 if hasattr(e, "code"):
                     raise ConnectionError(f"HTTP Error {e.code}: {getattr(e, 'reason', 'Unknown')}")
@@ -5981,7 +6340,11 @@ class AgentLoop:
             )
 
             if not tool_calls:
-                if self._agentic_enabled and not getattr(self, "_turn_validation_failed", False):
+                if (
+                    self._agentic_enabled
+                    and not self._awaiting_review
+                    and not getattr(self, "_turn_validation_failed", False)
+                ):
                     agentic_decision = self._agentic_controller.decide_after_text(
                         request_mode=request_mode,
                         dry_run=dry_run,
@@ -6044,9 +6407,14 @@ class AgentLoop:
                         stream_callback("\u200b🔍 Running Validator QA check on scene...\n")
 
                     self.debug_logger.log_phase_start("validation")
-                    val_report = self._validator.validate_build(
-                        goal=_goal, scene_context=self.world_model.to_prompt_context()
-                    )
+                    try:
+                        val_report = self._validator.validate_build(
+                            goal=_goal, scene_context=self.world_model.to_prompt_context()
+                        )
+                    except Exception as e:
+                        # An unreachable QA model must not discard a finished turn.
+                        self.debug_logger.log_system_note(f"Validator did not run: {e}")
+                        val_report = {"passed": False, "advisory_only": True}
                     self.debug_logger.log_phase_end(
                         "validation", status="ok" if val_report.get("passed") else "failed"
                     )
@@ -6084,6 +6452,7 @@ class AgentLoop:
                         )
                         if repair_plan:
                             plan_data = repair_plan
+                            self._set_plan_ledger(repair_plan)
                         val_msg += (
                             "Fix these issues now before considering the task complete.\n\n"
                             + replan_message
@@ -6166,6 +6535,7 @@ class AgentLoop:
                     request_mode == "build"
                     and not dry_run
                     and plan_data
+                    and not self._awaiting_review
                     and round_num < self.max_tool_rounds - 1
                     and self._plan_verification_count < 2
                 ):
@@ -6288,6 +6658,25 @@ class AgentLoop:
                 nonlocal hard_timeout_this_round
                 if self._cancel_event.is_set():
                     return
+                nested = res.pop("_nested", None) or []
+                is_agent_tool = self._agent_tools is not None and self._agent_tools.handles(
+                    tool_name
+                )
+                is_write = (
+                    any(n["write"] and n["ok"] for n in nested)
+                    if is_agent_tool
+                    else tool_name not in READ_ONLY_TOOLS
+                )
+                # Scene tools that ran inside this call count as work done, even
+                # when the call itself failed half-way.
+                for item in nested:
+                    tool_history.append(item["tool"])
+                    if item["write"] and item["ok"]:
+                        write_tools.append(item["tool"])
+                        if item["summary"]:
+                            mutation_summaries.append(item["summary"])
+                if not is_agent_tool:
+                    self._observe_tool_outcome(tool_name, args, res, is_write)
                 self._turn_tool_counts[tool_name] = self._turn_tool_counts.get(tool_name, 0) + 1
                 round_tool_names.append(tool_name)
                 tool_history.append(tool_name)
@@ -6348,7 +6737,7 @@ class AgentLoop:
                         successful_tools_this_round += 1
                     if (
                         res.get("status") == "ok"
-                        and tool_name not in READ_ONLY_TOOLS
+                        and is_write
                         and tool_name not in NON_SCENE_MUTATING_WRITE_TOOLS
                         and not res.get("_meta", {}).get("dry_run")
                     ):
@@ -6360,7 +6749,11 @@ class AgentLoop:
                         _target = args.get("node_path", "")
                         _key = f"{tool_name}:{_target}"
                         _success_node_counts[_key] = _success_node_counts.get(_key, 0) + 1
-                    if tool_name not in READ_ONLY_TOOLS and res.get("status") not in {"cancelled"}:
+                    if (
+                        is_write
+                        and not is_agent_tool
+                        and res.get("status") not in {"cancelled", "skipped"}
+                    ):
                         write_tools.append(tool_name)
                         mutation = self._summarize_mutation(tool_name, args, res)
                         if mutation:
@@ -6370,7 +6763,7 @@ class AgentLoop:
                         stream_callback(
                             f"\u200b{prefix} {tool_name} → {res.get('message', 'OK')[:120]}\n"
                         )
-                tool_msg = {"role": "tool", "content": json.dumps(res)}
+                tool_msg = {"role": "tool", "content": json.dumps(res, default=str)}
                 if tool_call_id:
                     tool_msg["tool_call_id"] = tool_call_id
                 current_messages.append(tool_msg)
@@ -6390,12 +6783,13 @@ class AgentLoop:
                 read_only_batch = [
                     (i, tc)
                     for i, tc in enumerate(tool_calls)
-                    if tc.get("function", {}).get("name", "").strip(" \"'") in READ_ONLY_TOOLS
+                    if tc.get("function", {}).get("name", "").strip(" \"'") in PARALLEL_SAFE_TOOLS
                 ]
                 write_batch = [
                     (i, tc)
                     for i, tc in enumerate(tool_calls)
-                    if tc.get("function", {}).get("name", "").strip(" \"'") not in READ_ONLY_TOOLS
+                    if tc.get("function", {}).get("name", "").strip(" \"'")
+                    not in PARALLEL_SAFE_TOOLS
                 ]
 
                 tool_results: dict[int, tuple] = {}
@@ -6460,6 +6854,8 @@ class AgentLoop:
                         tool_call_id, tool_name, args, attempt_sig, res = tool_results[i]
                         if tool_name:
                             _process_result(i, tool_call_id, tool_name, args, attempt_sig, res)
+
+            self._flush_pinned_context(current_messages)
 
             if hard_timeout_this_round:
                 self._turn_hou_main_thread_blocked = True
@@ -6856,35 +7252,31 @@ class AgentLoop:
         cleaned.append({"role": "system", "content": reminder})
         return cleaned
 
-    def _truncate_tool_history(self, messages: list, max_messages: int = 10) -> list:
-        """
-        Token-budget-aware context truncation using tiktoken for accuracy.
+    def _active_schema_tokens(self) -> int:
+        """Token cost of the tool schemas sent with each request (cached per list size)."""
+        schemas = getattr(self, "_active_schemas", None) or []
+        key = (id(schemas), len(schemas))
+        cached = getattr(self, "_schema_token_cache", None)
+        if cached is None or cached[0] != key:
+            cached = (key, count_tokens(json.dumps(schemas, default=str)) if schemas else 0)
+            self._schema_token_cache = cached
+        return cached[1]
 
-        Reserves 70% of context window for prompt + history, greedily
-        includes messages newest-first until budget exhausted. Individual
-        huge tool results (>2000 tokens) are trimmed inline.
-        """
-        from ._tokenizer import TokenBudget
-
-        if len(messages) > max_messages:
-            if messages and messages[0].get("role") == "system":
-                tail_keep = max(1, max_messages - 1)
-                messages = [messages[0], *messages[-tail_keep:]]
-            else:
-                messages = messages[-max_messages:]
-
+    def _truncate_tool_history(self, messages: list, max_messages: int | None = None) -> list:
+        """Fit the loop's messages into the context window. See ContextEngine."""
         context_window = getattr(self.llm, "context_window", None) or self.config.get(
             "context_window", 65536
         )
-        budget = TokenBudget(
-            context_window=context_window,
-            safety_margin=0.70,
-            max_single_result=2000,
-            min_messages_kept=2,
+        compacted = self._context_engine.compact(
+            messages,
+            context_window=int(context_window),
+            schema_tokens=self._active_schema_tokens(),
+            max_messages=max_messages,
         )
-        if budget.can_fit(messages):
-            return messages
-        return budget.truncate(messages)
+        stats = self._context_engine.last_stats
+        if stats.get("dropped_groups"):
+            self.debug_logger.log_phase("context_compaction", status="ok", meta=dict(stats))
+        return compacted
 
     # ── Tool execution timeout helper ─────────────────────────────────
     def _execute_with_timeout(self, func, timeout_s: float, **kwargs):
@@ -6936,8 +7328,13 @@ class AgentLoop:
         if tool_name == "connect":
             tool_name = "connect_nodes"
 
+        agent_tools = getattr(self, "_agent_tools", None)
+        if agent_tools is not None and agent_tools.handles(tool_name):
+            return agent_tools.execute(tool_name, args, dry_run=dry_run)
+
         if tool_name not in TOOL_FUNCTIONS:
-            return {"status": "error", "message": f"Unknown tool: {tool_name}"}
+            hint = " Use find_tools(query) to search the tool library." if agent_tools else ""
+            return {"status": "error", "message": f"Unknown tool: {tool_name}.{hint}"}
 
         # BUG-3: When the user has turned vision off (vision_enabled=false),
         # capture_pane still executes the expensive screenshot + OpenGL
@@ -6965,6 +7362,25 @@ class AgentLoop:
                 "data": None,
                 "_meta": {"dry_run": dry_run, "safety": safety_level},
                 "_correction_hint": correction,
+            }
+
+        # ── Studio policies ──────────────────────────────────────────────
+        # Checked before anything can run, so no prompt can talk its way past.
+        policy = self.tool_policy.evaluate(tool_name, args, is_read=tool_name in READ_ONLY_TOOLS)
+        if policy.action != "allow":
+            self.debug_logger.log_phase(
+                "policy", status=policy.action, meta={"tool": tool_name, "rule": policy.rule_id}
+            )
+        if policy.action == "deny":
+            return {
+                "status": "error",
+                "message": f"Blocked by policy: {policy.message}",
+                "data": None,
+                "_meta": {"dry_run": dry_run, "safety": safety_level, "policy": policy.rule_id},
+                "_correction_hint": (
+                    "This is a studio rule, not a fault. Do not try to get around it; choose an "
+                    "allowed approach or tell the user what is blocked."
+                ),
             }
 
         # ── Tool preconditions (cheap pre-call sanity checks) ───────────
@@ -7068,8 +7484,12 @@ class AgentLoop:
         if not dry_run and is_write_tool:
             self._ensure_turn_checkpoint(stream_callback=stream_callback)
 
-        if not dry_run and safety_level in {"confirm", "dangerous"}:
-            if tool_name == "delete_node":
+        policy_confirms = policy.action == "confirm"
+        if not dry_run and (safety_level in {"confirm", "dangerous"} or policy_confirms):
+            if policy_confirms:
+                target = args.get("node_path") or args.get("parent_path") or ""
+                desc = f"{tool_name} {target}: {policy.message}".replace(" :", ":")
+            elif tool_name == "delete_node":
                 node_path = args.get("node_path", "?")
                 desc = f"Delete node: {node_path}"
             elif tool_name == "disconnect_node":
@@ -7229,6 +7649,10 @@ class AgentLoop:
                         f"Suggested fix: {verdict['fix_action']}"
                     )
 
+            if policy.action == "warn":
+                sanitized["_policy_warning"] = policy.message
+            for problem in self.tool_policy.run_post_hooks(tool_name, args, sanitized):
+                self.debug_logger.log_system_note(problem)
             return sanitized
         except Exception as e:
             error_text = str(e)
@@ -7287,6 +7711,10 @@ class AgentLoop:
     def _select_loop_task(
         self, request_mode: str, round_num: int, consecutive_errors: int
     ) -> str | None:
+        # Repeated failure means the current model is stuck: hand the round to the
+        # stronger one, if configured, and drop back once a tool succeeds.
+        if consecutive_errors >= 2 and (self.config.get("model_routing") or {}).get("escalation"):
+            return "escalation"
         if request_mode == "build":
             if consecutive_errors == 0 and round_num < self.fast_build_rounds:
                 return "build"
@@ -8799,6 +9227,7 @@ class AgentLoop:
                 user_goal=user_message,
                 request_mode=request_mode,
                 checkpoint_path=getattr(self, "_current_turn_checkpoint_path", "") or "",
+                scene=self._scene_key(),
             )
             self.debug_logger.log_phase(
                 "workflow_state",
@@ -8841,6 +9270,9 @@ class AgentLoop:
         elif report.get("status") == "pass":
             status = "completed"
         elif getattr(self, "_last_turn_write_tools", None) and success:
+            status = "partial"
+        # A cancelled or budget-stopped turn is unfinished whatever else is true.
+        if (response_text or "").startswith(("⏹", "⏸")):
             status = "partial"
         try:
             store.finish_run(

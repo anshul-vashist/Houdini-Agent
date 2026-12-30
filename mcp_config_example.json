@@ -6,7 +6,8 @@
     "3. Optional: set HOUDINIMIND_MCP_TOKEN to the same value before launching Houdini and in this bridge config",
     "4. Dangerous/confirmation tools are blocked over MCP unless Houdini is launched with HOUDINIMIND_MCP_ALLOW_DANGEROUS=1",
     "5. The bridge connects via TCP to Houdini's internal server",
-    "6. If the package is not installed in your client runtime, set PYTHONPATH to this repo's src directory"
+    "6. If the package is not installed in your client runtime, set PYTHONPATH to this repo's src directory",
+    "7. Optional: set HOUDINIMIND_MCP_MODE=compact in the bridge env to expose tool search and scripting instead of about 150 separate tools"
   ],
   "gemini_cli_settings": {
     "_note": "Add this to your Gemini CLI settings.json (usually ~/.gemini/settings.json)",
