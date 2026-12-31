@@ -201,6 +201,9 @@ class OllamaClient:
         self._rate_limited_until = 0.0
         self.debug_logger = None  # set by AgentLoop after construction
         self._last_token_usage: dict = {}  # populated after each _ollama_chat call
+        # Running totals as reported by the server, for every kind of request.
+        self.usage_totals = {"requests": 0, "tokens_in": 0, "tokens_out": 0}
+        self._usage_lock = threading.Lock()
         self.request_retries = self.config.get(
             "request_retries", 5
         )  # Increased to 5 for better server recovery
@@ -810,6 +813,7 @@ class OllamaClient:
             "total_duration_ms": int(last_chunk.get("total_duration", 0) / 1_000_000) or None,
             "model": last_chunk.get("model", payload.get("model")),
         }
+        self._add_usage(last_chunk.get("prompt_eval_count"), last_chunk.get("eval_count"))
 
         assembled = {"role": "assistant", "content": "".join(content_parts)}
         if tool_calls_final:
@@ -1021,6 +1025,9 @@ class OllamaClient:
                 "total_duration_ms": int((time.time() - started_at) * 1000),
                 "model": payload.get("model"),
             }
+            self._add_usage(
+                self._last_token_usage["tokens_in"], self._last_token_usage["tokens_out"]
+            )
             assembled = {"role": "assistant", "content": "".join(content_parts)}
             tool_calls = [tool_calls_by_index[i] for i in sorted(tool_calls_by_index)]
             if tool_calls:
@@ -1284,6 +1291,12 @@ class OllamaClient:
                 self.temperature = old_temp
         return self._chat_simple_via_ollama(system, user, temperature=temperature, task=task)
 
+    def _add_usage(self, tokens_in: int | None, tokens_out: int | None) -> None:
+        with self._usage_lock:
+            self.usage_totals["requests"] += 1
+            self.usage_totals["tokens_in"] += int(tokens_in or 0)
+            self.usage_totals["tokens_out"] += int(tokens_out or 0)
+
     def _chat_simple_via_ollama(
         self, system: str, user: str, temperature: float | None = None, task: str = "research"
     ) -> str:
@@ -1330,6 +1343,7 @@ class OllamaClient:
                     if delta:
                         parts.append(delta)
                     if chunk.get("done"):
+                        self._add_usage(chunk.get("prompt_eval_count"), chunk.get("eval_count"))
                         break
             return "".join(parts)
 

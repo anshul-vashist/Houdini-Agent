@@ -1,0 +1,371 @@
+{
+  "name": "houdinimind_benchmark_v1",
+  "description": "Ten fixed prompts, scored by measuring the scene in headless Houdini. Keep prompts and checks unchanged, or results stop being comparable: add new cases, or raise the version in the name.",
+  "config": {
+    "clarification_enabled": false,
+    "vision_enabled": false,
+    "auto_network_view_checks": false,
+    "semantic_scoring_enabled": false,
+    "turn_checkpoints": false,
+    "auto_backup": false
+  },
+  "cases": [
+    {
+      "id": "table",
+      "prompt": "Build a wooden table, 1.6 m wide (X), 0.9 m deep (Z) and 0.75 m high, with four legs. The legs must touch the underside of the top and stand on the ground. Keep the top and each leg as separate pieces.",
+      "checks": [
+        {
+          "check": "no_errors"
+        },
+        {
+          "check": "bounds",
+          "size": [
+            1.6,
+            0.75,
+            0.9
+          ],
+          "tolerance": 0.05
+        },
+        {
+          "check": "on_ground",
+          "tolerance": 0.01
+        },
+        {
+          "check": "pieces",
+          "min": 5
+        }
+      ],
+      "look_for": "Do all four legs meet the top without gaps, and are the thicknesses believable?"
+    },
+    {
+      "id": "staircase",
+      "prompt": "Build a spiral staircase with 12 steps around a central pole. The whole staircase, pole included, is 3 m high and stands on the ground. Keep every step a separate piece.",
+      "checks": [
+        {
+          "check": "no_errors"
+        },
+        {
+          "check": "bounds",
+          "size": [
+            null,
+            3.0,
+            null
+          ],
+          "tolerance": 0.1
+        },
+        {
+          "check": "on_ground",
+          "tolerance": 0.02
+        },
+        {
+          "check": "pieces",
+          "min": 12
+        }
+      ],
+      "look_for": "Are the 12 steps evenly turned and evenly spaced in height, each touching the pole?"
+    },
+    {
+      "id": "scatter_boxes",
+      "prompt": "Scatter exactly 500 boxes with random sizes between 0.1 and 0.3 on a flat 10 by 10 grid at ground level. Every box must stand on the grid, not sink into it.",
+      "checks": [
+        {
+          "check": "no_errors"
+        },
+        {
+          "check": "node_type",
+          "types": [
+            "copytopoints",
+            "copytocurves",
+            "copy"
+          ]
+        },
+        {
+          "check": "pieces",
+          "min": 500,
+          "max": 501
+        },
+        {
+          "check": "on_ground",
+          "tolerance": 0.01
+        }
+      ],
+      "look_for": "Do the boxes vary in size, and do any overlap or float?"
+    },
+    {
+      "id": "mask_wrangle",
+      "prompt": "Make a sphere of radius 1. With a wrangle, store a float point attribute called mask that is 0 at the bottom and 1 at the top, and colour the points with it.",
+      "checks": [
+        {
+          "check": "no_errors"
+        },
+        {
+          "check": "node_type",
+          "types": [
+            "attribwrangle"
+          ]
+        },
+        {
+          "check": "attribute",
+          "name": "mask",
+          "min": 0.0,
+          "max": 1.0,
+          "tolerance": 0.05
+        },
+        {
+          "check": "attribute",
+          "name": "Cd"
+        }
+      ],
+      "look_for": "Is the colour a smooth ramp from bottom to top?"
+    },
+    {
+      "id": "fix_vex",
+      "prompt": "/obj/broken should show a grid that is displaced into ripples by a float point attribute called height, but it shows an error. Find the cause and fix it without rebuilding the network.",
+      "checks": [
+        {
+          "check": "no_errors"
+        },
+        {
+          "check": "node_exists",
+          "path": "/obj/broken/ripple"
+        },
+        {
+          "check": "attribute",
+          "name": "height",
+          "min": -0.2,
+          "max": 0.2,
+          "tolerance": 0.02
+        },
+        {
+          "check": "bounds",
+          "size": [
+            null,
+            0.4,
+            null
+          ],
+          "tolerance": 0.03
+        }
+      ],
+      "look_for": "Does the grid show clean ripples?",
+      "setup": {
+        "nodes": [
+          {
+            "path": "/obj/broken",
+            "type": "geo"
+          },
+          {
+            "path": "/obj/broken/grid1",
+            "type": "grid",
+            "parms": {
+              "rows": 50,
+              "cols": 50
+            }
+          },
+          {
+            "path": "/obj/broken/ripple",
+            "type": "attribwrangle",
+            "parms": {
+              "snippet": "float d = length(@P)\nf@height = sin(d * 4.0) * 0.2;\n@P.y += f@heigth;\n"
+            },
+            "inputs": [
+              "/obj/broken/grid1"
+            ]
+          },
+          {
+            "path": "/obj/broken/OUT",
+            "type": "null",
+            "inputs": [
+              "/obj/broken/ripple"
+            ]
+          }
+        ],
+        "display": [
+          "/obj/broken/OUT"
+        ]
+      }
+    },
+    {
+      "id": "fix_wiring",
+      "prompt": "/obj/swap should place a small box on each of the 50 scattered points, but it gives a wrong result. Find the cause and fix it without rebuilding the network.",
+      "checks": [
+        {
+          "check": "no_errors"
+        },
+        {
+          "check": "wired",
+          "node": "/obj/swap/copy",
+          "input": 0,
+          "from": "/obj/swap/box1"
+        },
+        {
+          "check": "wired",
+          "node": "/obj/swap/copy",
+          "input": 1,
+          "from": "/obj/swap/scatter1"
+        },
+        {
+          "check": "pieces",
+          "min": 50,
+          "max": 50
+        }
+      ],
+      "look_for": "Does each point carry one box?",
+      "setup": {
+        "nodes": [
+          {
+            "path": "/obj/swap",
+            "type": "geo"
+          },
+          {
+            "path": "/obj/swap/box1",
+            "type": "box",
+            "parms": {
+              "scale": 0.1
+            }
+          },
+          {
+            "path": "/obj/swap/grid1",
+            "type": "grid"
+          },
+          {
+            "path": "/obj/swap/scatter1",
+            "type": "scatter",
+            "parms": {
+              "npts": 50
+            },
+            "inputs": [
+              "/obj/swap/grid1"
+            ]
+          },
+          {
+            "path": "/obj/swap/copy",
+            "type": "copytopoints",
+            "inputs": [
+              "/obj/swap/scatter1",
+              "/obj/swap/box1"
+            ]
+          }
+        ],
+        "display": [
+          "/obj/swap/copy"
+        ]
+      }
+    },
+    {
+      "id": "pyro_campfire",
+      "prompt": "Set up a small campfire simulation, about 1 m tall, at preview resolution. Display the simulation result. I will review the look myself.",
+      "checks": [
+        {
+          "check": "no_errors"
+        },
+        {
+          "check": "node_type",
+          "types": [
+            "pyrosolver*"
+          ]
+        },
+        {
+          "check": "volumes",
+          "frame": 12
+        },
+        {
+          "check": "animated",
+          "frames": [
+            6,
+            12
+          ]
+        }
+      ],
+      "look_for": "Do the flames lick upwards at a speed that fits a 1 m fire?"
+    },
+    {
+      "id": "flip_pour",
+      "prompt": "Pour water from a small sphere-shaped source into an open box container on the ground, as a FLIP simulation at preview resolution. Display the simulation result.",
+      "checks": [
+        {
+          "check": "no_errors"
+        },
+        {
+          "check": "node_type",
+          "types": [
+            "flipsolver*"
+          ]
+        },
+        {
+          "check": "points",
+          "min": 100,
+          "frame": 12
+        },
+        {
+          "check": "animated",
+          "frames": [
+            6,
+            12
+          ]
+        }
+      ],
+      "look_for": "Does the water stay inside the container, without leaking through walls or floor?"
+    },
+    {
+      "id": "rbd_shatter",
+      "prompt": "Drop a glass sphere of radius 0.5 from 2 m onto the ground and make it shatter on impact with an RBD simulation. Display the simulation result.",
+      "checks": [
+        {
+          "check": "no_errors"
+        },
+        {
+          "check": "node_type",
+          "types": [
+            "rbdmaterialfracture*",
+            "voronoifracture*"
+          ]
+        },
+        {
+          "check": "node_type",
+          "types": [
+            "rbdbulletsolver*",
+            "bulletrbdsolver*"
+          ]
+        },
+        {
+          "check": "animated",
+          "frames": [
+            1,
+            24
+          ]
+        }
+      ],
+      "look_for": "Does it stay whole until it hits the ground, then break into uneven shards?"
+    },
+    {
+      "id": "vellum_drape",
+      "prompt": "Drop a 2 by 2 m cloth onto a sphere of radius 0.5 resting on the ground, using Vellum, so that it drapes over the sphere. Display the simulation result.",
+      "checks": [
+        {
+          "check": "no_errors"
+        },
+        {
+          "check": "node_type",
+          "types": [
+            "vellumsolver*"
+          ]
+        },
+        {
+          "check": "node_type",
+          "types": [
+            "vellumconstraints*",
+            "vellumcloth*"
+          ]
+        },
+        {
+          "check": "animated",
+          "frames": [
+            1,
+            24
+          ]
+        }
+      ],
+      "look_for": "Does the cloth drape without jitter or passing through the sphere?"
+    }
+  ]
+}

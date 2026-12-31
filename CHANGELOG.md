@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Tool policies in `data/policies.json`, which also apply over MCP. Confirmation prompts now say when a file or cache would be overwritten, and documentation snapshots ask before overwriting.
 - Optional `model_routing.escalation` model for turns that keep failing.
 - MCP bridge: compact mode, scripted calls, procedures, tool annotations, streamable-http.
+- Benchmark: `python scripts/benchmark.py` runs ten fixed prompts in headless Houdini, scores each by measuring the scene, and compares two runs.
 - Panel commands `/plan`, `/reviews`, `/policy`, `/skill library`, `/skill forget`.
 
 ### Changed

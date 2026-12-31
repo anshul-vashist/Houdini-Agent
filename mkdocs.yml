@@ -10,6 +10,7 @@ theme:
 nav:
   - Home: index.md
   - Agent Capabilities: AGENT_CAPABILITIES.md
+  - Benchmark: BENCHMARK.md
   - Agent Metadata Integration: AGENT_METADATA_INTEGRATION.md
   - Metadata-Aware Retrieval: METADATA_AWARE_RETRIEVAL.md
   - Production Agentic AI Redesign: PRODUCTION_AGENTIC_AI_REDESIGN.md

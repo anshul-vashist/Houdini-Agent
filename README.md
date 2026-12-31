@@ -222,12 +222,13 @@ Useful commands: `/plan`, `/reviews`, `/skill library`, `/skill forget <name>`, 
 | `Shift+Enter` | New line in message |
 | `Ctrl+L` | Clear conversation |
 
-### From the CLI (outside Houdini)
+### Benchmark (outside the Houdini window)
 
 ```bash
-houdinimind run --prompt "Build a FLIP whitewater setup" --model qwen3.5:397b-cloud
-houdinimind eval --suite tests/fixtures/eval_suite.jsonl
+python scripts/benchmark.py run --label first
 ```
+
+Runs ten fixed prompts in headless Houdini and scores each by measuring the scene. See [docs/BENCHMARK.md](docs/BENCHMARK.md).
 
 ---
 
