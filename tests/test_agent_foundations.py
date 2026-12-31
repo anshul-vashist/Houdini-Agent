@@ -8,6 +8,7 @@ import os
 import shutil
 import time
 import unittest
+from unittest import mock
 
 from tests.fake_hou import FakeHou, FakeParentNode
 
@@ -23,6 +24,16 @@ def _workspace_case_dir(name: str):
     shutil.rmtree(path, ignore_errors=True)
     os.makedirs(path, exist_ok=True)
     return path
+
+
+def _wait_for_panel_backend(panel, app, timeout_s: float = 10.0):
+    """The panel loads its backend on a thread; wait until it reports ready."""
+    deadline = time.monotonic() + timeout_s
+    while not getattr(panel, "_backend_ready", False):
+        if time.monotonic() > deadline:
+            raise AssertionError("panel backend never became ready")
+        app.processEvents()
+        time.sleep(0.01)
 
 
 class _FakeParmTemplate:
@@ -8582,7 +8593,7 @@ class AgentFoundationTests(unittest.TestCase):
         except Exception as exc:
             self.skipTest(f"PySide6 unavailable: {exc}")
 
-        QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+        app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
         case_dir = _workspace_case_dir("panel_positive_feedback_recipe")
 
         class _Recipes:
@@ -8638,6 +8649,7 @@ class AgentFoundationTests(unittest.TestCase):
             HoudiniMindPanel._start_event_hooks = lambda self: None
             HoudiniMindPanel._refresh_models_async = lambda self: None
             panel = HoudiniMindPanel()
+            _wait_for_panel_backend(panel, app)
             panel._last_turn_tools = [
                 {"name": "create_node", "args": {"node_type": "box", "name": "tabletop"}},
                 {"name": "set_parameter", "args": {"parm_name": "scale"}},
@@ -8663,9 +8675,14 @@ class AgentFoundationTests(unittest.TestCase):
             from PySide6 import QtWidgets
 
             from hm_ui.panel import HoudiniMindPanel
+            from houdinimind.agent.ui import _panel_state
         except Exception as exc:
             self.skipTest(f"PySide6 unavailable: {exc}")
 
+        # Other test modules install a fake `hou`; this test is about running without one.
+        patcher = mock.patch.object(_panel_state, "HOU_AVAILABLE", False)
+        patcher.start()
+        self.addCleanup(patcher.stop)
         app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
         case_dir = _workspace_case_dir("panel_action_availability")
         log_path = os.path.join(case_dir, "session.md")
@@ -8699,6 +8716,7 @@ class AgentFoundationTests(unittest.TestCase):
             HoudiniMindPanel._start_event_hooks = lambda self: None
             HoudiniMindPanel._refresh_models_async = lambda self: None
             panel = HoudiniMindPanel()
+            _wait_for_panel_backend(panel, app)
             panel._has_conversation_content = True
             panel._refresh_action_availability()
 
@@ -8712,7 +8730,8 @@ class AgentFoundationTests(unittest.TestCase):
 
             self.assertFalse(panel.more_actions_btn.isEnabled())
             self.assertFalse(panel.refresh_models_btn.isEnabled())
-            self.assertFalse(panel.debug_log_action.isEnabled())
+            # The log is written live, so it stays readable during a turn.
+            self.assertTrue(panel.debug_log_action.isEnabled())
         finally:
             if panel is not None:
                 try:
@@ -8764,6 +8783,7 @@ class AgentFoundationTests(unittest.TestCase):
             HoudiniMindPanel._start_event_hooks = lambda self: None
             HoudiniMindPanel._refresh_models_async = lambda self: None
             panel = HoudiniMindPanel()
+            _wait_for_panel_backend(panel, app)
             panel._show_debug_log()
             app.processEvents()
 

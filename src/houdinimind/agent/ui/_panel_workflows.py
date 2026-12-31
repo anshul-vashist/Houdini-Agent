@@ -423,6 +423,11 @@ class PanelWorkflowMixin:
             self._add_system_note(f"Export failed: {e}")
 
     def _record_feedback(self, accepted: bool):
+        on_feedback = getattr(self.agent, "on_user_feedback", None)
+        if on_feedback is not None:
+            note = on_feedback(accepted)
+            if note:
+                self._add_system_note(f"🧠 {note}")
         if self.memory:
             self.memory.record_feedback(accepted)
             if accepted:

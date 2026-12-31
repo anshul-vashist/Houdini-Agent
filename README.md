@@ -19,7 +19,10 @@ HoudiniMind is a multi-agent framework that drives SideFX Houdini 21 via a curat
 
 - **Plan → Act → Observe loop** with a critic that gates tool calls before they touch the scene.
 - **Schema-validated tool layer** — every call is validated against a JSON Schema in `data/schema/`; unknown keys and out-of-range values are rejected before any `hou.*` call. This blocks malformed tool calls; it does not guarantee the model's plan is correct, which is why the Observe/Verify steps exist.
-- **32,768-token context** with sliding compaction for dense node networks.
+- **32,768-token context** that keeps the request, plan and rules in place while old tool results are cleared (and can be read back).
+- **Agent-level tools** — tool search, scripted tool calls, parallel read-only helpers, measured parameter variants, loadable FX procedures and an artist review loop. See [Agent capabilities](docs/AGENT_CAPABILITIES.md).
+- **Resumable builds** — plan progress is ticked from what tools really did; type `continue` after an interruption, even in a new session.
+- **Studio policies** — protect approved nodes and caches with rules in `data/policies.json`; they also apply to MCP clients.
 - **Deep RAG 2.0** — 700+ SOP node docs, 50+ furniture recipes, VEX snippets, and logic workflows queried at planning time.
 - **Real-time flight recorder** — every session writes a line-buffered `session.md` that survives hard Houdini crashes.
 - **MCP server** — drive Houdini from Cursor, or any MCP client.
@@ -207,6 +210,10 @@ Submit any natural-language prompt. Examples:
 
 The agent plans, calls Houdini tools, observes the result, and iterates until the goal is met or it reports a specific blocker. Every step is saved to `data/debug/sessions/<timestamp>/session.jsonl`.
 
+After a build, **Accept** saves its steps as a reusable procedure and **Reject** records that the version was turned down.
+
+Useful commands: `/plan`, `/reviews`, `/skill library`, `/skill forget <name>`, `/policy`, `/help`.
+
 ### Keyboard shortcuts
 
 | Shortcut | Action |
@@ -215,12 +222,13 @@ The agent plans, calls Houdini tools, observes the result, and iterates until th
 | `Shift+Enter` | New line in message |
 | `Ctrl+L` | Clear conversation |
 
-### From the CLI (outside Houdini)
+### Benchmark (outside the Houdini window)
 
 ```bash
-houdinimind run --prompt "Build a FLIP whitewater setup" --model qwen3.5:397b-cloud
-houdinimind eval --suite tests/fixtures/eval_suite.jsonl
+python scripts/benchmark.py run --label first
 ```
+
+Runs ten fixed prompts in headless Houdini and scores each by measuring the scene. See [docs/BENCHMARK.md](docs/BENCHMARK.md).
 
 ---
 
@@ -250,7 +258,11 @@ The MCP server lets external editors like Cursor co-drive a live Houdini session
 }
 ```
 
-**Step 3 — Test.** In Cursor, open the MCP tool list — you should see HoudiniMind tools like `create_node`, `get_scene_info`, etc.
+**Step 3 — Test.** In Cursor, open the MCP tool list — you should see HoudiniMind tools like `create_node`, `get_scene_summary`, etc.
+
+**Fewer tokens.** By default the bridge registers about 150 tools. If your client puts every tool definition in the prompt, add `"HOUDINIMIND_MCP_MODE": "compact"` to `env`: the client then sees `find_tools`, `call_tool` and `run_tool_script` instead.
+
+**Other transports.** Set `MCP_TRANSPORT` to `sse` or `streamable-http`, with `MCP_SSE_HOST` (default `127.0.0.1`) and `MCP_SSE_PORT` (default `8765`). There is no authentication on this port, so keep it on localhost.
 
 ---
 

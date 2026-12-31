@@ -18,31 +18,39 @@ New in v2:
 
 _tiktoken_encoder = None
 _tiktoken_encoding = None
+_tiktoken_failed = False
 
 
 def _get_tiktoken_encoder():
-    global _tiktoken_encoder, _tiktoken_encoding
+    """Return a tiktoken encoder, or None when it cannot be loaded.
+
+    tiktoken downloads its vocabulary on first use. On an offline or firewalled
+    workstation that raises a network error, so any failure is remembered for the
+    session: callers use the heuristic instead of retrying the download per call.
+    """
+    global _tiktoken_encoder, _tiktoken_encoding, _tiktoken_failed
     if _tiktoken_encoder is not None:
         return _tiktoken_encoder
+    if _tiktoken_failed:
+        return None
 
     try:
         import tiktoken
-
-        try:
-            _tiktoken_encoder = tiktoken.get_encoding("cl100k_base")
-            _tiktoken_encoding = "cl100k_base"
-        except KeyError:
-            try:
-                _tiktoken_encoder = tiktoken.get_encoding("p50k_base")
-                _tiktoken_encoding = "p50k_base"
-            except KeyError:
-                _tiktoken_encoder = tiktoken.get_encoding("gpt2")
-                _tiktoken_encoding = "gpt2"
     except ImportError:
-        _tiktoken_encoder = None
-        _tiktoken_encoding = None
+        _tiktoken_failed = True
+        return None
 
-    return _tiktoken_encoder
+    for name in ("cl100k_base", "p50k_base", "gpt2"):
+        try:
+            _tiktoken_encoder = tiktoken.get_encoding(name)
+            _tiktoken_encoding = name
+            return _tiktoken_encoder
+        except (KeyError, ValueError):
+            continue  # encoding unknown to this tiktoken version
+        except Exception:
+            break  # network/cache failure: the other vocabularies would fail too
+    _tiktoken_failed = True
+    return None
 
 
 def count_tokens(text: str) -> int:
@@ -81,9 +89,9 @@ _MESSAGE_TOKEN_CACHE: dict = {}
 _MESSAGE_TOKEN_CACHE_MAX = 4096
 
 
-def _message_fingerprint(role: str, content: str, tool_calls_n: int) -> tuple:
+def _message_fingerprint(role: str, content: str, tool_calls_text: str) -> tuple:
     body = content if len(content) <= 128 else content[:64] + content[-64:]
-    return (role, len(content), tool_calls_n, body)
+    return (role, len(content), tool_calls_text, body)
 
 
 def count_message_tokens(msg: dict) -> int:
@@ -115,14 +123,24 @@ def count_message_tokens(msg: dict) -> int:
         content = str(content)
 
     tool_calls_n = len(msg["tool_calls"]) if msg.get("tool_calls") else 0
-    fp = _message_fingerprint(role, content, tool_calls_n)
+    # Call arguments can carry whole VEX snippets, so they are counted by content.
+    tool_calls_text = (
+        " ".join(
+            str((call.get("function") or {}).get("arguments") or "")
+            for call in msg["tool_calls"]
+            if isinstance(call, dict)
+        )
+        if tool_calls_n
+        else ""
+    )
+    fp = _message_fingerprint(role, content, tool_calls_text)
     cached = _MESSAGE_TOKEN_CACHE.get(fp)
     if cached is not None:
         return cached
 
     tokens = count_tokens(content) + overhead
     if tool_calls_n:
-        tokens += 15 * tool_calls_n
+        tokens += 15 * tool_calls_n + count_tokens(tool_calls_text)
 
     if len(_MESSAGE_TOKEN_CACHE) >= _MESSAGE_TOKEN_CACHE_MAX:
         # Evict a single arbitrary entry to keep the cache bounded.
